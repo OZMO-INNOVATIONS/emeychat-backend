@@ -2,7 +2,8 @@ import nodemailer, { Transporter } from 'nodemailer';
 
 /**
  * Production Email Service & OTP Dispatcher for EmyChat.
- * Supports SMTP (Gmail/custom) and Resend when configured, with clean logging fallback.
+ * Prioritizes HTTPS (443) APIs (Brevo / Resend) so Render Free Tier works reliably,
+ * with SMTP (nodemailer) for local/VPS environments and a clean console fallback.
  */
 
 export interface EmailOptions {
@@ -14,6 +15,23 @@ export interface EmailOptions {
 
 let cachedTransporter: Transporter | null = null;
 let cachedSmtpKey: string | null = null;
+
+function parseFromAddress(rawFrom?: string): { name: string; email: string } {
+    const fallbackEmail =
+        process.env.SMTP_USER?.trim() || 'support@emychat.com';
+    const value = rawFrom?.trim();
+    if (!value) {
+        return { name: 'EmyChat', email: fallbackEmail };
+    }
+    const match = value.match(/^(.*)<([^>]+)>$/);
+    if (match) {
+        return {
+            name: match[1].trim().replace(/^"|"$/g, '') || 'EmyChat',
+            email: match[2].trim(),
+        };
+    }
+    return { name: 'EmyChat', email: value };
+}
 
 function getSmtpTransporter(): Transporter | null {
     const user = process.env.SMTP_USER?.trim();
@@ -44,7 +62,69 @@ function getSmtpTransporter(): Transporter | null {
 export async function sendEmail(options: EmailOptions): Promise<boolean> {
     const { to, subject, text, html } = options;
 
-    // 1. SMTP (e.g. Gmail App Password via nodemailer)
+    // 1. Brevo HTTP API over HTTPS (443) — works on Render Free Tier, sends to any email
+    const brevoApiKey = process.env.BREVO_API_KEY?.trim();
+    if (brevoApiKey) {
+        try {
+            const sender = parseFromAddress(process.env.EMAIL_FROM);
+            const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'api-key': brevoApiKey,
+                    Accept: 'application/json',
+                },
+                body: JSON.stringify({
+                    sender: { name: sender.name, email: sender.email },
+                    to: [{ email: to }],
+                    subject,
+                    htmlContent: html,
+                    textContent: text,
+                }),
+            });
+
+            if (res.ok) {
+                console.log(`[EMAIL DISPATCH] Sent successfully via Brevo to ${to}`);
+                return true;
+            }
+            const errBody = await res.text();
+            console.error(`[EMAIL DISPATCH] Brevo error (${res.status}):`, errBody);
+        } catch (err) {
+            console.error('[EMAIL DISPATCH] Brevo request error:', err);
+        }
+    }
+
+    // 2. Resend HTTP API over HTTPS (443)
+    const resendApiKey = process.env.RESEND_API_KEY?.trim();
+    if (resendApiKey) {
+        try {
+            const res = await fetch('https://api.resend.com/emails', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${resendApiKey}`,
+                },
+                body: JSON.stringify({
+                    from: process.env.EMAIL_FROM || 'EmyChat <onboarding@resend.dev>',
+                    to: [to],
+                    subject,
+                    html,
+                    text,
+                }),
+            });
+
+            if (res.ok) {
+                console.log(`[EMAIL DISPATCH] Sent successfully via Resend to ${to}`);
+                return true;
+            }
+            const errBody = await res.text();
+            console.error(`[EMAIL DISPATCH] Resend error (${res.status}):`, errBody);
+        } catch (err) {
+            console.error('[EMAIL DISPATCH] Resend request error:', err);
+        }
+    }
+
+    // 3. SMTP (works locally or on non-SMTP-blocked hosts)
     const transporter = getSmtpTransporter();
     if (transporter) {
         try {
@@ -65,35 +145,7 @@ export async function sendEmail(options: EmailOptions): Promise<boolean> {
         }
     }
 
-    // 2. Resend HTTP API
-    const resendApiKey = process.env.RESEND_API_KEY;
-    if (resendApiKey) {
-        try {
-            const res = await fetch('https://api.resend.com/emails', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${resendApiKey}`,
-                },
-                body: JSON.stringify({
-                    from: process.env.EMAIL_FROM || 'EmyChat <support@emychat.com>',
-                    to: [to],
-                    subject,
-                    html,
-                    text,
-                }),
-            });
-
-            if (res.ok) {
-                console.log(`[EMAIL DISPATCH] Sent successfully via Resend to ${to}`);
-                return true;
-            }
-        } catch (err) {
-            console.error('[EMAIL DISPATCH] External mail provider error:', err);
-        }
-    }
-
-    // 3. Default development & server log output
+    // 4. Default development & server log fallback
     console.log('\n================================================================');
     console.log(`[EMAIL DISPATCH] To: ${to}`);
     console.log(`[EMAIL DISPATCH] Subject: ${subject}`);
