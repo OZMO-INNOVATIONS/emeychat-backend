@@ -1,14 +1,13 @@
 import path from 'path';
 import mammoth from 'mammoth';
 import prisma from '../../config/database';
-import { createGenAIClient } from './emy.genai';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pdfParse = require('pdf-parse') as (buffer: Buffer) => Promise<{ text: string }>;
 
 const MAX_CHUNK_CHARS = 900;
 const CHUNK_OVERLAP_CHARS = 150;
-const EMBEDDING_MODEL = process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001';
+const LOCAL_EMBEDDING_DIMS = 256;
 
 export interface RetrievedChunk {
     id: string;
@@ -92,25 +91,70 @@ export function chunkText(rawText: string): string[] {
     return chunks;
 }
 
-export async function generateEmbedding(text: string): Promise<number[] | null> {
-    const ai = await createGenAIClient();
-    if (!ai) return null;
+const STOP_WORDS = new Set([
+    'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'of', 'to', 'in',
+    'for', 'with', 'about', 'what', 'how', 'when', 'where', 'who', 'why', 'can',
+    'do', 'does', 'my', 'our', 'your', 'this', 'that', 'are', 'was', 'were',
+    'be', 'been', 'being', 'have', 'has', 'had', 'from', 'by', 'as', 'it', 'its',
+]);
 
-    try {
-        const response = await ai.models.embedContent({
-            model: EMBEDDING_MODEL,
-            contents: text,
-        });
+function tokenizeText(s: string): string[] {
+    return s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length > 1 && !STOP_WORDS.has(t));
+}
 
-        const values = response.embeddings?.[0]?.values;
-        if (Array.isArray(values) && values.length > 0) {
-            return values;
-        }
-        return null;
-    } catch (error) {
-        console.warn('Embedding generation failed, falling back to keyword search:', error);
-        return null;
+function fnv1aHash(str: string): number {
+    let hash = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+        hash ^= str.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
     }
+    return hash >>> 0;
+}
+
+/**
+ * Generates a deterministic, zero-cost local feature-hashed embedding vector
+ * from unigrams and bigrams so semantic similarity runs without external APIs.
+ */
+export async function generateEmbedding(text: string): Promise<number[] | null> {
+    const tokens = tokenizeText(text);
+    if (tokens.length === 0) return null;
+
+    const vec = new Array<number>(LOCAL_EMBEDDING_DIMS).fill(0);
+
+    for (let i = 0; i < tokens.length; i++) {
+        const unigram = tokens[i];
+        const idx = fnv1aHash(unigram) % LOCAL_EMBEDDING_DIMS;
+        vec[idx] += 1;
+
+        // Character 4-gram prefixes for morphological/stem similarity
+        if (unigram.length >= 4) {
+            const stemIdx = fnv1aHash(`pre:${unigram.slice(0, 4)}`) % LOCAL_EMBEDDING_DIMS;
+            vec[stemIdx] += 0.5;
+        }
+
+        // Bigrams for phrase context
+        if (i + 1 < tokens.length) {
+            const bigram = `${unigram}_${tokens[i + 1]}`;
+            const biIdx = fnv1aHash(bigram) % LOCAL_EMBEDDING_DIMS;
+            vec[biIdx] += 1.25;
+        }
+    }
+
+    let normSq = 0;
+    for (let i = 0; i < vec.length; i++) {
+        normSq += vec[i] * vec[i];
+    }
+    const norm = Math.sqrt(normSq);
+    if (norm === 0) return null;
+
+    for (let i = 0; i < vec.length; i++) {
+        vec[i] = vec[i] / norm;
+    }
+    return vec;
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
@@ -128,33 +172,32 @@ function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 function keywordOverlapScore(query: string, content: string): number {
-    const stopWords = new Set([
-        'the', 'is', 'at', 'which', 'on', 'a', 'an', 'and', 'or', 'of', 'to', 'in',
-        'for', 'with', 'about', 'what', 'how', 'when', 'where', 'who', 'why', 'can',
-        'do', 'does', 'my', 'our', 'your', 'this', 'that', 'are', 'was', 'were',
-    ]);
-
-    const tokenize = (s: string) =>
-        s
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]/g, ' ')
-            .split(/\s+/)
-            .filter((t) => t.length > 1 && !stopWords.has(t));
-
-    const queryTokens = Array.from(new Set(tokenize(query)));
+    const queryTokens = Array.from(new Set(tokenizeText(query)));
     if (queryTokens.length === 0) return 0;
 
     const lowerContent = content.toLowerCase();
+    const contentTokens = new Set(tokenizeText(content));
     let matches = 0;
+
     for (const token of queryTokens) {
-        if (lowerContent.includes(token)) {
+        if (contentTokens.has(token)) {
             matches += 1;
+        } else if (lowerContent.includes(token)) {
+            matches += 0.8;
+        } else if (token.length >= 4) {
+            const prefix = token.slice(0, 4);
+            for (const ct of contentTokens) {
+                if (ct.startsWith(prefix)) {
+                    matches += 0.5;
+                    break;
+                }
+            }
         }
     }
-    return matches / queryTokens.length;
+    return Math.min(1, matches / queryTokens.length);
 }
 
-export class EmyDocumentService {
+export class EmeyDocumentService {
     async uploadDocument(
         userId: string,
         file: { originalname: string; mimetype: string; size: number; buffer: Buffer },
@@ -331,4 +374,4 @@ export class EmyDocumentService {
     }
 }
 
-export const emyDocumentService = new EmyDocumentService();
+export const emeyDocumentService = new EmeyDocumentService();

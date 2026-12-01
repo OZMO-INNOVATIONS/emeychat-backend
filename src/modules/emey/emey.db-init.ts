@@ -5,7 +5,7 @@ let initialized = false;
 /**
  * Ensures Emy tables exist in PostgreSQL (safe & idempotent over PgBouncer/pooler connections).
  */
-export async function ensureEmyTables(): Promise<void> {
+export async function ensureEmeyTables(): Promise<void> {
     if (initialized) return;
 
     try {
