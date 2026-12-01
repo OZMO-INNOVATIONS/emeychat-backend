@@ -3,7 +3,14 @@ import mammoth from 'mammoth';
 import prisma from '../../config/database';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const pdfParse = require('pdf-parse') as (buffer: Buffer) => Promise<{ text: string }>;
+const pdfParseModule = require('pdf-parse') as
+    | ((buffer: Buffer) => Promise<{ text: string }>)
+    | {
+          PDFParse: new (opts: { data: Buffer | Uint8Array }) => {
+              getText: () => Promise<{ text?: string }>;
+              destroy?: () => Promise<void>;
+          };
+      };
 
 const MAX_CHUNK_CHARS = 900;
 const CHUNK_OVERLAP_CHARS = 150;
@@ -25,8 +32,17 @@ export async function extractTextFromBuffer(
     const ext = path.extname(fileName).toLowerCase();
 
     if (ext === '.pdf' || mimeType === 'application/pdf') {
-        const parsed = await pdfParse(buffer);
-        return (parsed.text || '').trim();
+        if (typeof pdfParseModule === 'function') {
+            const parsed = await pdfParseModule(buffer);
+            return (parsed.text || '').trim();
+        }
+        const parser = new pdfParseModule.PDFParse({ data: buffer });
+        try {
+            const parsed = await parser.getText();
+            return (parsed.text || '').trim();
+        } finally {
+            await parser.destroy?.().catch(() => undefined);
+        }
     }
 
     if (
