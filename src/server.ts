@@ -44,6 +44,8 @@ app.use(cors({
             'https://emychat-project.firebaseapp.com',
             'https://emychat-project01.web.app',
             'https://emychat-project01.firebaseapp.com',
+            'https://emeychat-project01.web.app',
+            'https://emeychat-project01.firebaseapp.com',
             process.env.FRONTEND_URL,
         ].filter(Boolean);
 
@@ -78,7 +80,7 @@ app.use('/api/v1/inbox', inboxRoutes);
 
 app.use('/api/v1/whatsapp', whatsappRoutes);
 
-app.use('/api/v1/emy', emyRoutes);
+app.use(['/api/v1/emy', '/api/v1/emey'], emyRoutes);
 app.use('/api/v1/workspaces', workspaceRoutes);
 void ensureEmyTables();
 void ensureWorkspaceTable();
