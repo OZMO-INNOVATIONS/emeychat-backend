@@ -24,6 +24,17 @@ export interface RetrievedChunk {
     score: number;
 }
 
+function cleanExtractedPdfText(raw: string): string {
+    return raw
+        .replace(/\r\n/g, '\n')
+        // Remove pdf-parse v2 page footer markers like "-- 1 of 3 --"
+        .replace(/^\s*--\s*\d+\s+of\s+\d+\s*--\s*$/gim, '')
+        // Remove standalone "Page X of Y" or "Page X" lines
+        .replace(/^\s*Page\s+\d+(\s+of\s+\d+)?\s*$/gim, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
 export async function extractTextFromBuffer(
     buffer: Buffer,
     fileName: string,
@@ -34,12 +45,12 @@ export async function extractTextFromBuffer(
     if (ext === '.pdf' || mimeType === 'application/pdf') {
         if (typeof pdfParseModule === 'function') {
             const parsed = await pdfParseModule(buffer);
-            return (parsed.text || '').trim();
+            return cleanExtractedPdfText(parsed.text || '');
         }
         const parser = new pdfParseModule.PDFParse({ data: buffer });
         try {
             const parsed = await parser.getText();
-            return (parsed.text || '').trim();
+            return cleanExtractedPdfText(parsed.text || '');
         } finally {
             await parser.destroy?.().catch(() => undefined);
         }
@@ -187,25 +198,58 @@ function cosineSimilarity(a: number[], b: number[]): number {
     return denom === 0 ? 0 : dot / denom;
 }
 
+function isEditDistanceAtMostOne(a: string, b: string): boolean {
+    if (Math.abs(a.length - b.length) > 1) return false;
+    let i = 0;
+    let j = 0;
+    let edits = 0;
+    while (i < a.length && j < b.length) {
+        if (a[i] === b[j]) {
+            i++;
+            j++;
+        } else {
+            edits++;
+            if (edits > 1) return false;
+            if (a.length > b.length) i++;
+            else if (b.length > a.length) j++;
+            else {
+                i++;
+                j++;
+            }
+        }
+    }
+    if (i < a.length || j < b.length) edits++;
+    return edits <= 1;
+}
+
 function keywordOverlapScore(query: string, content: string): number {
     const queryTokens = Array.from(new Set(tokenizeText(query)));
     if (queryTokens.length === 0) return 0;
 
     const lowerContent = content.toLowerCase();
-    const contentTokens = new Set(tokenizeText(content));
+    const contentTokens = Array.from(new Set(tokenizeText(content)));
+    const contentSet = new Set(contentTokens);
     let matches = 0;
 
     for (const token of queryTokens) {
-        if (contentTokens.has(token)) {
+        if (contentSet.has(token)) {
             matches += 1;
         } else if (lowerContent.includes(token)) {
-            matches += 0.8;
+            matches += 0.85;
         } else if (token.length >= 4) {
             const prefix = token.slice(0, 4);
+            let matched = false;
             for (const ct of contentTokens) {
-                if (ct.startsWith(prefix)) {
-                    matches += 0.5;
+                if (ct.startsWith(prefix) || isEditDistanceAtMostOne(token, ct)) {
+                    matches += 0.6;
+                    matched = true;
                     break;
+                }
+            }
+            if (!matched && token.length >= 5) {
+                const stem = token.slice(0, 5);
+                if (lowerContent.includes(stem)) {
+                    matches += 0.5;
                 }
             }
         }
@@ -329,6 +373,33 @@ export class EmeyDocumentService {
         return count > 0;
     }
 
+    async getDocumentOverviewChunks(
+        userId: string,
+        limit = 8,
+    ): Promise<RetrievedChunk[]> {
+        const chunks = await prisma.documentChunk.findMany({
+            where: {
+                userId,
+                document: { status: 'READY' },
+            },
+            orderBy: [{ chunkIndex: 'asc' }],
+            take: limit,
+            include: {
+                document: {
+                    select: { fileName: true },
+                },
+            },
+        });
+
+        return chunks.map((chunk) => ({
+            id: chunk.id,
+            documentId: chunk.documentId,
+            fileName: chunk.document.fileName,
+            content: chunk.content,
+            score: 0.5,
+        }));
+    }
+
     async searchUserChunks(
         userId: string,
         query: string,
@@ -339,6 +410,7 @@ export class EmeyDocumentService {
                 userId,
                 document: { status: 'READY' },
             },
+            orderBy: [{ chunkIndex: 'asc' }],
             include: {
                 document: {
                     select: { fileName: true },
@@ -362,7 +434,7 @@ export class EmeyDocumentService {
             }
 
             const combinedScore = queryEmbedding && Array.isArray(chunk.embedding)
-                ? vecScore * 0.75 + kwScore * 0.25
+                ? vecScore * 0.5 + kwScore * 0.5
                 : kwScore;
 
             return {
@@ -377,13 +449,19 @@ export class EmeyDocumentService {
         scored.sort((a, b) => b.score - a.score);
 
         // Return topK chunks that have meaningful relevance
-        const relevant = scored.filter((c) => c.score > 0.12).slice(0, topK);
+        const relevant = scored.filter((c) => c.score > 0.10).slice(0, topK);
         if (relevant.length > 0) return relevant;
 
-        // If user has documents and asked a broad summary question ("what is in my docs?"),
-        // return top 3 chunks as fallback context if score > 0 or if query references documents.
-        if (/\b(doc|document|file|pdf|company|policy|upload|summary|summarize)\b/i.test(query)) {
-            return scored.slice(0, Math.min(3, scored.length));
+        // If user has documents and asked a broad summary/company question,
+        // return chunks in document order so the analyzer can summarize properly.
+        if (/\b(doc|document|file|pdf|company|policy|upload|summary|summarize|about|details|info|information|explain|tell)\b/i.test(query)) {
+            return chunks.slice(0, Math.min(topK, chunks.length)).map((chunk) => ({
+                id: chunk.id,
+                documentId: chunk.documentId,
+                fileName: chunk.document.fileName,
+                content: chunk.content,
+                score: 0.25,
+            }));
         }
 
         return [];

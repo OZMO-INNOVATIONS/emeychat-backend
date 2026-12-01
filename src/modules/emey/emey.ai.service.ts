@@ -215,84 +215,158 @@ function isGreetingOrSmallTalk(message: string): string | null {
 }
 
 function looksLikeCompanyDocQuestion(message: string): boolean {
-    return /\b(company|business|policy|policies|procedure|procedures|internal|hr|refund|return|shipping|warranty|our product|our service|our price|our pricing|my doc|my document|my file|uploaded|knowledge base|pdf|docx|handbook|manual|sop|faq)\b/i.test(
+    return /\b(company|business|policy|policies|procedure|procedures|internal|hr|refund|return|shipping|warranty|our product|our service|our price|our pricing|my doc|my document|my file|uploaded|knowledge base|pdf|docx|handbook|manual|sop|faq|leave|holiday|holidays|salary|hours|timing|timings|conduct|rules|details|overview)\b/i.test(
         message,
     );
 }
 
 function isBroadSummaryRequest(message: string): boolean {
-    return /\b(summary|summarize|overview|what is in|contents of|all documents|my docs|my documents)\b/i.test(
+    return /\b(summary|summarize|overview|what is in|contents of|all documents|my docs|my documents|about the company|about company|about this pdf|about the pdf|about my pdf|tell me about|explain this|what does it say)\b/i.test(
         message,
+    ) || /^(what\s+about\s+(the|thre|our|my)?\s*(company|doc|document|pdf|file|policy)|tell\s+me\s+more)$/i.test(normalizeText(message));
+}
+
+function isAffirmativeFollowUp(message: string): boolean {
+    const clean = normalizeText(message);
+    return /^(yes|yeah|yep|sure|ok|okay|please|go ahead|tell me more|more|more details|continue|next|explain more)$/.test(
+        clean,
     );
 }
 
-function buildDocumentAnswer(query: string, chunks: RetrievedChunk[]): string {
-    const queryTokens = extractKeywords(query);
-    const uniqueFiles = Array.from(new Set(chunks.map((c) => c.fileName)));
+function isNoiseLine(line: string): boolean {
+    const trimmed = line.trim();
+    if (trimmed.length < 6) return true;
+    if (/^--\s*\d+\s+of\s+\d+\s*--$/i.test(trimmed)) return true;
+    if (/^page\s+\d+(\s+of\s+\d+)?$/i.test(trimmed)) return true;
+    if (/page\s+\d+\s+of\s+\d+$/i.test(trimmed) && trimmed.length < 90) return true;
+    if (/^(policy parameter|standard company rule|section|table of contents)$/i.test(trimmed)) return true;
+    if (/^policy parameter\s+standard company rule$/i.test(trimmed)) return true;
+    return false;
+}
 
-    if (isBroadSummaryRequest(query)) {
-        const snippets = chunks.slice(0, 3).map((chunk) => {
-            const firstSentences = chunk.content
-                .split(/(?<=[.!?])\s+/)
-                .slice(0, 3)
-                .join(' ')
-                .trim();
-            return `- **${chunk.fileName}**: ${firstSentences}`;
-        });
+function extractCleanDocumentLines(chunks: RetrievedChunk[]): Array<{ text: string; fileName: string }> {
+    const result: Array<{ text: string; fileName: string }> = [];
+    const seen = new Set<string>();
+
+    for (const chunk of chunks) {
+        const rawLines = chunk.content
+            .split(/\n+/)
+            .map((l) => l.replace(/\s+/g, ' ').trim())
+            .filter((l) => !isNoiseLine(l));
+
+        for (const line of rawLines) {
+            const key = line.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                result.push({ text: line, fileName: chunk.fileName });
+            }
+        }
+    }
+    return result;
+}
+
+function buildDocumentAnswer(
+    query: string,
+    chunks: RetrievedChunk[],
+    isOverview = false,
+): string {
+    const uniqueFiles = Array.from(new Set(chunks.map((c) => c.fileName)));
+    const fileLabel = uniqueFiles.join(', ');
+    const lines = extractCleanDocumentLines(chunks);
+
+    if (lines.length === 0) {
+        const fallbackExcerpt = chunks[0].content.slice(0, 500).trim();
+        return `Here is what I found in **${chunks[0].fileName}**:\n\n${fallbackExcerpt}`;
+    }
+
+    if (isOverview || isBroadSummaryRequest(query)) {
+        // Group meaningful points cleanly, skipping pure short headings when followed by detail
+        const highlights: string[] = [];
+        for (let i = 0; i < lines.length && highlights.length < 8; i++) {
+            const current = lines[i].text;
+            const next = i + 1 < lines.length ? lines[i + 1].text : null;
+
+            // Combine a short section heading with its immediately following explanation
+            if (
+                current.length < 48 &&
+                !/[.!?]$/.test(current) &&
+                next &&
+                next.length > current.length
+            ) {
+                highlights.push(`- **${current}**: ${next}`);
+                i++;
+            } else if (current.length >= 18) {
+                highlights.push(`- ${current}`);
+            }
+        }
+
+        if (highlights.length === 0) {
+            highlights.push(...lines.slice(0, 6).map((l) => `- ${l.text}`));
+        }
+
         return [
-            `Here is a summary from your uploaded documents (${uniqueFiles.join(', ')}):`,
+            `Here is a clear overview from **${fileLabel}**:`,
             '',
-            ...snippets,
+            ...highlights,
+            '',
+            'Ask me about any specific topic (for example, leave policy, working hours, or company rules) and I will give you the exact details.',
         ].join('\n');
     }
 
-    // Score individual sentences across the top retrieved chunks
-    const scoredSentences: Array<{ sentence: string; fileName: string; score: number }> = [];
+    // Specific question: score each line + combine adjacent context when a heading or key matches
+    const queryTokens = extractKeywords(query);
+    const scoredBlocks: Array<{ text: string; score: number; index: number }> = [];
 
-    for (const chunk of chunks.slice(0, 3)) {
-        const sentences = chunk.content
-            .split(/(?<=[.!?])\s+|\n+/)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 12);
+    for (let i = 0; i < lines.length; i++) {
+        const current = lines[i].text;
+        const lower = current.toLowerCase();
+        let hits = 0;
 
-        for (const sentence of sentences) {
-            const lower = sentence.toLowerCase();
-            let hits = 0;
-            for (const token of queryTokens) {
-                if (lower.includes(token)) hits += 1;
+        for (const token of queryTokens) {
+            if (lower.includes(token)) {
+                hits += 1;
+            } else if (token.length >= 4 && lower.includes(token.slice(0, 4))) {
+                hits += 0.6;
             }
-            const ratio = queryTokens.length > 0 ? hits / queryTokens.length : 0;
-            scoredSentences.push({
-                sentence,
-                fileName: chunk.fileName,
-                score: ratio + chunk.score * 0.35,
+        }
+
+        if (hits > 0) {
+            const next = i + 1 < lines.length ? lines[i + 1].text : null;
+            const combined =
+                current.length < 55 && !/[.!?]$/.test(current) && next
+                    ? `**${current}**: ${next}`
+                    : current;
+
+            scoredBlocks.push({
+                text: combined,
+                score: queryTokens.length > 0 ? hits / queryTokens.length : hits,
+                index: i,
             });
         }
     }
 
-    scoredSentences.sort((a, b) => b.score - a.score);
+    scoredBlocks.sort((a, b) => b.score - a.score || a.index - b.index);
 
     const picked: string[] = [];
     const seen = new Set<string>();
-    for (const item of scoredSentences) {
-        if (picked.length >= 4) break;
-        if (!seen.has(item.sentence)) {
-            seen.add(item.sentence);
-            picked.push(item.sentence);
+    for (const block of scoredBlocks) {
+        if (picked.length >= 5) break;
+        if (!seen.has(block.text)) {
+            seen.add(block.text);
+            picked.push(block.text);
         }
     }
 
     if (picked.length === 0) {
-        const fallbackExcerpt = chunks[0].content.slice(0, 420).trim();
-        return `From **${chunks[0].fileName}**:\n\n${fallbackExcerpt}`;
+        const fallbackLines = lines.slice(0, 5).map((l) => `- ${l.text}`);
+        return `Here is the closest information I found in **${fileLabel}**:\n\n${fallbackLines.join('\n')}`;
     }
 
-    const header =
-        uniqueFiles.length === 1
-            ? `Based on **${uniqueFiles[0]}**:`
-            : `Based on your uploaded documents (${uniqueFiles.join(', ')}):`;
-
-    return `${header}\n\n${picked.map((s) => `- ${s}`).join('\n')}`;
+    return [
+        `Based on **${fileLabel}**:`,
+        '',
+        ...picked.map((p) => `- ${p}`),
+    ].join('\n');
 }
 
 function matchPlatformTopic(query: string): KnowledgeTopic | null {
@@ -330,7 +404,21 @@ export class EmyAiService {
     }): { reply: string; usedDocs: boolean } {
         const { message, history, isAuthenticated, hasUploadedDocs, retrievedChunks } = params;
 
-        // 1. Greetings & small talk
+        // 1. Greetings & small talk (but allow affirmative follow-ups like "yes" if continuing doc context)
+        const lastAssistantTurn = [...history].reverse().find((t) => t.role === 'assistant');
+        const wasDiscussingDocs =
+            Boolean(lastAssistantTurn) &&
+            /Based on|overview from|uploaded documents|Company Knowledge Documents/i.test(
+                lastAssistantTurn!.content,
+            );
+
+        if (isAffirmativeFollowUp(message) && hasUploadedDocs && wasDiscussingDocs && retrievedChunks.length > 0) {
+            return {
+                reply: buildDocumentAnswer('summary', retrievedChunks, true),
+                usedDocs: true,
+            };
+        }
+
         const greetingReply = isGreetingOrSmallTalk(message);
         if (greetingReply) {
             return { reply: greetingReply, usedDocs: false };
@@ -339,10 +427,10 @@ export class EmyAiService {
         // 2. Uploaded company document matches (prioritized when relevant chunks exist)
         if (
             retrievedChunks.length > 0 &&
-            (retrievedChunks[0].score >= 0.12 || isBroadSummaryRequest(message))
+            (retrievedChunks[0].score >= 0.10 || isBroadSummaryRequest(message))
         ) {
             return {
-                reply: buildDocumentAnswer(message, retrievedChunks),
+                reply: buildDocumentAnswer(message, retrievedChunks, isBroadSummaryRequest(message)),
                 usedDocs: true,
             };
         }
@@ -407,11 +495,18 @@ export class EmyAiService {
         if (params.userId) {
             hasUploadedDocs = await emeyDocumentService.hasDocuments(params.userId);
             if (hasUploadedDocs) {
-                retrievedChunks = await emeyDocumentService.searchUserChunks(
-                    params.userId,
-                    trimmedMessage,
-                    5,
-                );
+                if (isBroadSummaryRequest(trimmedMessage) || isAffirmativeFollowUp(trimmedMessage)) {
+                    retrievedChunks = await emeyDocumentService.getDocumentOverviewChunks(
+                        params.userId,
+                        8,
+                    );
+                } else {
+                    retrievedChunks = await emeyDocumentService.searchUserChunks(
+                        params.userId,
+                        trimmedMessage,
+                        5,
+                    );
+                }
             }
 
             const previousMessages = await prisma.emyChatMessage.findMany({
