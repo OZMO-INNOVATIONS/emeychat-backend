@@ -15,8 +15,8 @@ import automationRoutes from './modules/automation/automation.routes';
 import inboxRoutes from './modules/inbox/inbox.routes';
 import whatsappRoutes from './modules/whatsapp/whatsapp.routes';
 import whatsAppService from './modules/whatsapp/whatsapp.service';
-import emyRoutes from './modules/emy/emy.routes';
-import { ensureEmyTables } from './modules/emy/emy.db-init';
+import emeyRoutes from './modules/emey/emey.routes';
+import { ensureEmeyTables } from './modules/emey/emey.db-init';
 import workspaceRoutes, { ensureWorkspaceTable } from './modules/workspace/workspace.routes';
 
 const app = express();
@@ -80,9 +80,9 @@ app.use('/api/v1/inbox', inboxRoutes);
 
 app.use('/api/v1/whatsapp', whatsappRoutes);
 
-app.use(['/api/v1/emy', '/api/v1/emey'], emyRoutes);
+app.use(['/api/v1/emy', '/api/v1/emey'], emeyRoutes);
 app.use('/api/v1/workspaces', workspaceRoutes);
-void ensureEmyTables();
+void ensureEmeyTables();
 void ensureWorkspaceTable();
 
 // Root endpoint

@@ -1,8 +1,8 @@
 import { Response } from 'express';
 import { z } from 'zod';
 import { AuthenticatedRequest } from '../auth/auth.types';
-import { emyAiService } from './emy.ai.service';
-import { emyDocumentService } from './emy.document.service';
+import { emyAiService } from './emey.ai.service';
+import { emeyDocumentService } from './emey.document.service';
 
 const chatSchema = z.object({
     message: z.string().min(1, 'Message is required').max(4000, 'Message is too long'),
@@ -89,7 +89,7 @@ export class EmyController {
             if (!req.userId) {
                 return res.status(401).json({ success: false, message: 'Authentication required' });
             }
-            const documents = await emyDocumentService.listDocuments(req.userId);
+            const documents = await emeyDocumentService.listDocuments(req.userId);
             return res.status(200).json({
                 success: true,
                 data: documents,
@@ -116,7 +116,7 @@ export class EmyController {
                 });
             }
 
-            const document = await emyDocumentService.uploadDocument(req.userId, file);
+            const document = await emeyDocumentService.uploadDocument(req.userId, file);
             return res.status(201).json({
                 success: true,
                 message: 'Document uploaded and processed successfully',
@@ -141,7 +141,7 @@ export class EmyController {
                 return res.status(400).json({ success: false, message: 'Document ID is required' });
             }
 
-            const deleted = await emyDocumentService.deleteDocument(req.userId, documentId);
+            const deleted = await emeyDocumentService.deleteDocument(req.userId, documentId);
             if (!deleted) {
                 return res.status(404).json({
                     success: false,
@@ -163,4 +163,4 @@ export class EmyController {
     }
 }
 
-export const emyController = new EmyController();
+export const emeyController = new EmyController();

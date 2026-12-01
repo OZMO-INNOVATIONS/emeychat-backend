@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { authenticate } from '../../middleware/auth.middleware';
 import { AuthenticatedRequest } from '../auth/auth.types';
-import { emyController } from './emy.controller';
+import { emeyController } from './emey.controller';
 
 const router = Router();
 
@@ -42,17 +42,17 @@ const optionalAuthenticate = (
 };
 
 // Chat endpoints
-router.post('/chat', optionalAuthenticate, (req, res) => emyController.chat(req, res));
-router.get('/history', authenticate, (req, res) => emyController.getHistory(req, res));
-router.delete('/history', authenticate, (req, res) => emyController.clearHistory(req, res));
+router.post('/chat', optionalAuthenticate, (req, res) => emeyController.chat(req, res));
+router.get('/history', authenticate, (req, res) => emeyController.getHistory(req, res));
+router.delete('/history', authenticate, (req, res) => emeyController.clearHistory(req, res));
 
 // User-isolated company document endpoints
-router.get('/documents', authenticate, (req, res) => emyController.listDocuments(req, res));
+router.get('/documents', authenticate, (req, res) => emeyController.listDocuments(req, res));
 router.post('/documents', authenticate, upload.single('file'), (req, res) =>
-    emyController.uploadDocument(req, res),
+    emeyController.uploadDocument(req, res),
 );
 router.delete('/documents/:id', authenticate, (req, res) =>
-    emyController.deleteDocument(req, res),
+    emeyController.deleteDocument(req, res),
 );
 
 export default router;
