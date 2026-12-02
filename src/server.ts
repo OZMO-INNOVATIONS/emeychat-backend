@@ -40,12 +40,8 @@ app.use(cors({
         }
 
         const allowedOrigins = [
-            'https://emychat-project.web.app',
-            'https://emychat-project.firebaseapp.com',
-            'https://emychat-project01.web.app',
-            'https://emychat-project01.firebaseapp.com',
-            'https://emeychat-project01.web.app',
-            'https://emeychat-project01.firebaseapp.com',
+            'https://emeychat.web.app',
+            'https://emeychat.firebaseapp.com',
             process.env.FRONTEND_URL,
         ].filter(Boolean);
 
